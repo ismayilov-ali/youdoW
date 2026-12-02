@@ -13,6 +13,7 @@ Xüsusiyyətlər: Multi-URL Yükləmə (Eyni anda 99 linkə qədər), MP3 Albom 
 import os
 import sys
 import shutil
+import subprocess
 import threading
 import time
 import re
@@ -82,6 +83,7 @@ LANGUAGES = {
         "playlist_checkbox": "Əgər playlist linkidirsə, bütün videoları yüklə",
         "subtitles_checkbox": "Altyazıları yüklə (mövcuddursa)",
         "album_art_checkbox": "🎵 Albom qapağını (şəklini) MP3-ə əlavə et",
+        "whatsapp_checkbox": "📱 WhatsApp Uyğun (H.264 + AAC)",
         "dest_label": "Saxlanılacaq Qovluq (İstənilən Qovluğu Seçə Bilərsiniz):",
         "browse_btn": "📂 Qovluq Seç",
         "open_dir_btn": "🚀 Qovluğu Aç",
@@ -162,6 +164,7 @@ LANGUAGES = {
         "playlist_checkbox": "If playlist link, download all videos",
         "subtitles_checkbox": "Download subtitles (if available)",
         "album_art_checkbox": "🎵 Embed album cover into MP3/Audio",
+        "whatsapp_checkbox": "📱 WhatsApp Compatible (H.264 + AAC)",
         "dest_label": "Save Directory (Select Any Folder):",
         "browse_btn": "📂 Browse",
         "open_dir_btn": "🚀 Open Folder",
@@ -242,6 +245,7 @@ LANGUAGES = {
         "playlist_checkbox": "Oynatma listesi bağlantısı ise tüm videoları indir",
         "subtitles_checkbox": "Altyazıları indir (varsa)",
         "album_art_checkbox": "🎵 Albüm kapağını (resmini) MP3'e ekle",
+        "whatsapp_checkbox": "📱 WhatsApp Uyumlu (H.264 + AAC)",
         "dest_label": "Kayıt Klasörü (İstediğiniz Klasörü Seçebilirsiniz):",
         "browse_btn": "📂 Klasör Seç",
         "open_dir_btn": "🚀 Klasörü Aç",
@@ -317,6 +321,24 @@ def get_ffmpeg_path():
     return None
 
 
+def get_ffprobe_path():
+    """FFprobe icra faylının yolunu müəyyən edir."""
+    if hasattr(sys, '_MEIPASS'):
+        bundle_ffprobe = os.path.join(sys._MEIPASS, "ffprobe.exe")
+        if os.path.exists(bundle_ffprobe):
+            return bundle_ffprobe
+
+    base_dir = get_base_dir()
+    for candidate in [
+        os.path.join(base_dir, "ffprobe.exe"),
+        os.path.join(base_dir, "bin", "ffprobe.exe"),
+        shutil.which("ffprobe"),
+    ]:
+        if candidate and os.path.exists(candidate):
+            return candidate
+    return None
+
+
 def sanitize_filename(name):
     """
     Windows əməliyyat sistemində fayl adında qadağan olunmuş simvolları
@@ -375,6 +397,124 @@ class YTDLPLogger:
         self.log_callback(f"[XƏTA] {msg}")
 
 
+_PP_BASE = yt_dlp.postprocessor.PostProcessor if yt_dlp else object
+
+
+class WhatsAppCompatPostProcessor(_PP_BASE):
+    """
+    MP4 faylının WhatsApp (və mobil cihazlar) tərəfindən problemsiz qəbul edilməsi üçün
+    video (H.264 / yuv420p) və səs (AAC) kodeklərini yoxlayır, ehtiyac olduqda
+    avtomatik konvertasiya edib faststart (moov atom) əlavə edir.
+    """
+    def __init__(self, ffmpeg_bin, ffprobe_bin, log_callback):
+        if yt_dlp:
+            super().__init__()
+        self.ffmpeg_bin = ffmpeg_bin
+        self.ffprobe_bin = ffprobe_bin
+        self.log_callback = log_callback
+
+    def _probe_streams(self, filepath, information):
+        vcodec = (information.get('vcodec') or '').lower()
+        acodec = (information.get('acodec') or '').lower()
+        pix_fmt = ''
+
+        if self.ffprobe_bin:
+            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+            try:
+                v_out = subprocess.check_output(
+                    [
+                        self.ffprobe_bin, '-v', 'error', '-select_streams', 'v:0',
+                        '-show_entries', 'stream=codec_name,pix_fmt',
+                        '-of', 'default=noprint_wrappers=1:nokey=1', filepath
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    text=True,
+                ).strip().splitlines()
+                if len(v_out) >= 1:
+                    vcodec = v_out[0].strip().lower()
+                if len(v_out) >= 2:
+                    pix_fmt = v_out[1].strip().lower()
+
+                a_out = subprocess.check_output(
+                    [
+                        self.ffprobe_bin, '-v', 'error', '-select_streams', 'a:0',
+                        '-show_entries', 'stream=codec_name',
+                        '-of', 'default=noprint_wrappers=1:nokey=1', filepath
+                    ],
+                    stderr=subprocess.DEVNULL,
+                    creationflags=flags,
+                    text=True,
+                ).strip().splitlines()
+                acodec = a_out[0].strip().lower() if a_out else 'none'
+            except Exception:
+                pass
+
+        return vcodec, pix_fmt, acodec
+
+    def run(self, information):
+        filepath = information.get('filepath')
+        if not filepath or not os.path.exists(filepath) or not filepath.lower().endswith('.mp4'):
+            return [], information
+
+        if not self.ffmpeg_bin:
+            return [], information
+
+        vcodec, pix_fmt, acodec = self._probe_streams(filepath, information)
+
+        v_ok = (vcodec == 'h264' or vcodec.startswith('avc1')) and (not pix_fmt or pix_fmt == 'yuv420p')
+        a_ok = (acodec in ('aac', 'none', '') or acodec.startswith('mp4a'))
+
+        if v_ok and a_ok:
+            return [], information
+
+        self.log_callback(
+            f"[WhatsApp] Kodek uyğunlaşdırılır ({vcodec or '?'} / {acodec or '?'}) -> H.264 + AAC..."
+        )
+
+        temp_out = filepath + ".wa_tmp.mp4"
+        cmd = [self.ffmpeg_bin, '-y', '-i', filepath]
+
+        if v_ok:
+            cmd.extend(['-c:v', 'copy'])
+        else:
+            cmd.extend([
+                '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                '-profile:v', 'high', '-level', '4.1',
+                '-preset', 'veryfast', '-crf', '22',
+            ])
+
+        if a_ok:
+            cmd.extend(['-c:a', 'copy'])
+        else:
+            cmd.extend(['-c:a', 'aac', '-b:a', '192k', '-ac', '2'])
+
+        cmd.extend(['-movflags', '+faststart', temp_out])
+
+        flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+        try:
+            res = subprocess.run(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=flags,
+                text=True,
+            )
+            if res.returncode == 0 and os.path.exists(temp_out) and os.path.getsize(temp_out) > 0:
+                os.replace(temp_out, filepath)
+                self.log_callback("[WhatsApp] Video H.264 + AAC formatına uğurla uyğunlaşdırıldı [✔]")
+            else:
+                if os.path.exists(temp_out):
+                    os.remove(temp_out)
+                self.log_callback("[XƏBƏRDARLIQ] WhatsApp uyğunlaşdırması alınmadı, orijinal MP4 saxlanıldı.")
+        except Exception as e:
+            if os.path.exists(temp_out):
+                os.remove(temp_out)
+            self.log_callback(f"[XƏBƏRDARLIQ] WhatsApp konvertasiya xətası: {e}")
+
+        return [], information
+
+
 # =============================================================================
 # Əsas Tətbiq İnterfeysi (GUI)
 # =============================================================================
@@ -403,8 +543,9 @@ class YouDowApp(ctk.CTk):
         self.current_download_index = 0
         self.total_download_count = 0
 
-        # Albom şəkli (Cover Art) vəziyyəti (Standart olaraq aktiv)
+        # Albom şəkli (Cover Art) və WhatsApp uyğunluğu vəziyyətləri
         self.album_art_var = ctk.BooleanVar(value=True)
+        self.whatsapp_compat_var = ctk.BooleanVar(value=True)
 
         # Proqram vəziyyətləri (State variables)
         self.download_thread = None
@@ -971,7 +1112,7 @@ class YouDowApp(ctk.CTk):
         self.opt2_menu.set("MP4")
         self.opt2_menu.grid(row=0, column=3, sticky="w", pady=4)
 
-        # Əlavə Seçimlər
+        # Əlavə Seçimlər (2x2 səliqəli şəbəkə)
         extra_row = ctk.CTkFrame(opt_inner, fg_color="transparent")
         extra_row.pack(fill="x", pady=(5, 0))
 
@@ -982,7 +1123,7 @@ class YouDowApp(ctk.CTk):
             variable=self.playlist_var,
             font=ctk.CTkFont(size=12)
         )
-        self.playlist_checkbox.pack(side="left", padx=(0, 18))
+        self.playlist_checkbox.grid(row=0, column=0, sticky="w", padx=(0, 24), pady=(0, 6))
 
         self.subtitles_var = ctk.BooleanVar(value=False)
         self.subtitles_checkbox = ctk.CTkCheckBox(
@@ -991,7 +1132,7 @@ class YouDowApp(ctk.CTk):
             variable=self.subtitles_var,
             font=ctk.CTkFont(size=12)
         )
-        self.subtitles_checkbox.pack(side="left", padx=(0, 18))
+        self.subtitles_checkbox.grid(row=0, column=1, sticky="w", pady=(0, 6))
 
         # Albom şəkli (Cover Art) Seçimi
         self.album_art_checkbox = ctk.CTkCheckBox(
@@ -1000,7 +1141,16 @@ class YouDowApp(ctk.CTk):
             variable=self.album_art_var,
             font=ctk.CTkFont(size=12)
         )
-        self.album_art_checkbox.pack(side="left")
+        self.album_art_checkbox.grid(row=1, column=0, sticky="w", padx=(0, 24))
+
+        # WhatsApp Uyğunluğu (H.264 + AAC) Seçimi
+        self.whatsapp_checkbox = ctk.CTkCheckBox(
+            extra_row,
+            text=self.t("whatsapp_checkbox"),
+            variable=self.whatsapp_compat_var,
+            font=ctk.CTkFont(size=12)
+        )
+        self.whatsapp_checkbox.grid(row=1, column=1, sticky="w")
 
     def _create_destination_section(self):
         dest_frame = ctk.CTkFrame(self.main_container, corner_radius=12)
@@ -1194,6 +1344,7 @@ class YouDowApp(ctk.CTk):
         self.playlist_checkbox.configure(text=t["playlist_checkbox"])
         self.subtitles_checkbox.configure(text=t["subtitles_checkbox"])
         self.album_art_checkbox.configure(text=t["album_art_checkbox"])
+        self.whatsapp_checkbox.configure(text=t["whatsapp_checkbox"])
 
         # Qovluq bölməsi
         self.dest_lbl.configure(text=t["dest_label"])
@@ -1582,14 +1733,49 @@ class YouDowApp(ctk.CTk):
             elif "360p" in opt1:
                 res_limit = 360
 
-            if res_limit:
-                ydl_opts['format'] = f'bestvideo[height<={res_limit}]+bestaudio/best[height<={res_limit}]/best'
+            use_wa_compat = self.whatsapp_compat_var.get() and video_format == "mp4"
+
+            if use_wa_compat:
+                # WhatsApp yalnız MP4 daxilində H.264 (avc1) + AAC (mp4a) qəbul edir.
+                # Əvvəlcə YouTube-un hazır H.264 + AAC axınlarını seçirik (çox sürətli),
+                # tapılmazsa əsas axını endirib post-processor ilə uyğunlaşdırırıq.
+                if res_limit:
+                    ydl_opts['format'] = (
+                        f'bestvideo[height<={res_limit}][vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+                        f'best[height<={res_limit}][vcodec^=avc1][acodec^=mp4a]/'
+                        f'bestvideo[height<={res_limit}]+bestaudio/best[height<={res_limit}]/best'
+                    )
+                else:
+                    ydl_opts['format'] = (
+                        'bestvideo[vcodec^=avc1]+bestaudio[acodec^=mp4a]/'
+                        'best[vcodec^=avc1][acodec^=mp4a]/'
+                        'bestvideo+bestaudio/best'
+                    )
+                ydl_opts['postprocessor_args'] = {'merger': ['-movflags', '+faststart']}
             else:
-                ydl_opts['format'] = 'bestvideo+bestaudio/best'
+                if res_limit:
+                    ydl_opts['format'] = f'bestvideo[height<={res_limit}]+bestaudio/best[height<={res_limit}]/best'
+                else:
+                    ydl_opts['format'] = 'bestvideo+bestaudio/best'
 
             ydl_opts['merge_output_format'] = video_format
 
         return ydl_opts
+
+    def _run_ydl_download(self, url, ydl_opts, mode, opt2):
+        """yt-dlp yükləməsini icra edir və lazım olduqda WhatsApp post-processor-unu qoşur."""
+        t = LANGUAGES.get(self.current_lang, LANGUAGES["az"])
+        is_audio = mode == t["mode_audio"] or "Audio" in mode or "Ses" in mode
+        use_wa_compat = (not is_audio) and self.whatsapp_compat_var.get() and opt2.lower() == "mp4"
+        ffmpeg_bin = get_ffmpeg_path()
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            if use_wa_compat and ffmpeg_bin:
+                ydl.add_post_processor(
+                    WhatsAppCompatPostProcessor(ffmpeg_bin, get_ffprobe_path(), self._append_log),
+                    when='post_process'
+                )
+            ydl.download([url])
 
     def _download_worker(self, url, dest_folder, mode, opt1, opt2, allow_playlist, get_subtitles, custom_filename):
         """Tək video yükləmə axını."""
@@ -1604,8 +1790,7 @@ class YouDowApp(ctk.CTk):
             self._append_log(f"[STARTED] Dest: {dest_folder}")
             self._append_log(f"[STARTED] URL: {url}")
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([url])
+            self._run_ydl_download(url, ydl_opts, mode, opt2)
 
             self.after(0, self._on_download_complete, None)
 
@@ -1645,8 +1830,7 @@ class YouDowApp(ctk.CTk):
                     dest_folder, mode, opt1, opt2, allow_playlist, get_subtitles, "%(title)s"
                 )
 
-                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                    ydl.download([url])
+                self._run_ydl_download(url, ydl_opts, mode, opt2)
 
                 success_count += 1
                 self._append_log(f"[✔ UĞURLU] [{idx}/{total}] Link tamamlandı: {url}")
